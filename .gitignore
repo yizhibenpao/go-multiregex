@@ -1,0 +1,13 @@
+# Local build artifacts
+*.exe
+*.test
+$out
+*.out
+
+# Local secrets and environment files
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx

@@ -1,0 +1,10 @@
+{
+  "rules": [
+    {"ID": 1, "Name": "number", "Expr": "foo[0-9]+", "Priority": 0},
+    {"ID": 2, "Name": "token", "Expr": "bar", "Priority": 1}
+  ],
+  "options": {
+    "MatchMode": 1,
+    "EnableDFA": true
+  }
+}
