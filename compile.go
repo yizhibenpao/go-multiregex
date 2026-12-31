@@ -1266,7 +1266,11 @@ func validatePatternLexicalLimitsContext(
 				if inClass {
 					classFirst = false
 				}
-				i++
+				if quoted && next != 'E' {
+					i++
+				} else {
+					i = lexicalEscapeEnd(pattern, i)
+				}
 			}
 			continue
 		}
@@ -1422,7 +1426,7 @@ func validatePatternLexicalShapeLowerBoundsContext(
 					return err
 				}
 			}
-			i++
+			i = lexicalEscapeEnd(rewritten, i)
 			continue
 		}
 
@@ -1652,6 +1656,109 @@ func patternRepeatEnd(pattern string, start int) int {
 		}
 	}
 	return -1
+}
+
+func isHexDigit(value byte) bool {
+	return value >= '0' && value <= '9' ||
+		value >= 'a' && value <= 'f' ||
+		value >= 'A' && value <= 'F'
+}
+
+func lexicalEscapeEnd(pattern string, slash int) int {
+	if slash < 0 || slash >= len(pattern) || pattern[slash] != '\\' ||
+		slash+1 >= len(pattern) {
+		return slash
+	}
+	next := pattern[slash+1]
+	switch next {
+	case 'x':
+		if slash+2 < len(pattern) && pattern[slash+2] == '{' {
+			if close := strings.IndexByte(pattern[slash+3:], '}'); close >= 0 {
+				return slash + 3 + close
+			}
+		} else if slash+3 < len(pattern) &&
+			isHexDigit(pattern[slash+2]) && isHexDigit(pattern[slash+3]) {
+			return slash + 3
+		}
+	case 'u':
+		if slash+5 < len(pattern) {
+			valid := true
+			for i := slash + 2; i <= slash+5; i++ {
+				if !isHexDigit(pattern[i]) {
+					valid = false
+					break
+				}
+			}
+			if valid {
+				return slash + 5
+			}
+		}
+	case 'U':
+		if slash+9 < len(pattern) {
+			valid := true
+			for i := slash + 2; i <= slash+9; i++ {
+				if !isHexDigit(pattern[i]) {
+					valid = false
+					break
+				}
+			}
+			if valid {
+				return slash + 9
+			}
+		}
+	case 'N', 'O', 'P', 'o', 'p':
+		if slash+2 < len(pattern) && pattern[slash+2] == '{' {
+			if close := strings.IndexByte(pattern[slash+3:], '}'); close >= 0 {
+				return slash + 3 + close
+			}
+		}
+	case 'g', 'k':
+		if end := findBackreferenceEnd(pattern, slash); end >= 0 {
+			return end
+		}
+	default:
+		if next >= '0' && next <= '7' {
+			if end := prefilterOctalEscapeEnd(pattern, slash); end >= 0 {
+				return end
+			}
+		}
+	}
+	return slash + 1
+}
+
+func isPatternByteEscaped(pattern string, index int) bool {
+	backslashes := 0
+	for i := index - 1; i >= 0 && pattern[i] == '\\'; i-- {
+		backslashes++
+	}
+	return backslashes&1 != 0
+}
+
+func isPortableBracedEscape(pattern string, brace int) bool {
+	if brace < 2 || pattern[brace-2] != '\\' ||
+		isPatternByteEscaped(pattern, brace-2) {
+		return false
+	}
+	switch pattern[brace-1] {
+	case 'g', 'k', 'N', 'O', 'P', 'X', 'o', 'p', 'x':
+		return true
+	default:
+		return false
+	}
+}
+
+func isPrefilterBoundedRepeatEnd(pattern string, end int) bool {
+	if end <= 0 || end >= len(pattern) || pattern[end] != '}' {
+		return false
+	}
+	start := strings.LastIndexByte(pattern[:end], '{')
+	if start < 0 || isPatternByteEscaped(pattern, start) ||
+		isPortableBracedEscape(pattern, start) ||
+		patternRepeatEnd(pattern, start+1) != end {
+		return false
+	}
+	_, _, bounded := patternRepeatBounds(pattern[start+1 : end])
+	return bounded
 }
 
 func patternRepeatBounds(body string) (minimum, maximum uint64, bounded bool) {
@@ -2057,7 +2164,7 @@ func rewritePrefilterUnsupportedSyntax(pattern string, utf8Mode bool) (string, e
 			}
 		}
 		if ch == '+' && i > 0 && pattern[i-1] == '}' &&
-			(i < 2 || pattern[i-2] != '\\') {
+			isPrefilterBoundedRepeatEnd(pattern, i-1) {
 			// {m,n}+ is possessive; the preceding bounded repeat is already
 			// a regular superset when the final '+' is removed.
 			continue
@@ -2270,6 +2377,14 @@ func rewriteExtendedSyntax(pattern string) string {
 		if quoted {
 			out.WriteByte(ch)
 			continue
+		}
+		if !inClass && strings.HasPrefix(pattern[i:], "(?#") {
+			if end := strings.IndexByte(pattern[i+3:], ')'); end >= 0 {
+				i += end + 3
+				continue
+			}
+			out.WriteString(pattern[i:])
+			break
 		}
 		if !inClass && extended {
 			if unicode.IsSpace(rune(ch)) {
@@ -2632,7 +2747,7 @@ func rewriteSpecialEscapes(pattern string, utf8Mode bool, special specialTokens)
 				if err != nil || value > uint64(utf8.MaxRune) {
 					return "", fmt.Errorf(`invalid \o{...} escape`)
 				}
-				out.WriteRune(rune(value))
+				fmt.Fprintf(&out, `\x{%x}`, value)
 				i = end
 				continue
 			case 'c':
@@ -2668,7 +2783,7 @@ func rewriteSpecialEscapes(pattern string, utf8Mode bool, special specialTokens)
 				if err != nil || value > uint64(utf8.MaxRune) {
 					return "", fmt.Errorf(`invalid \N{U+hex} escape`)
 				}
-				out.WriteRune(rune(value))
+				fmt.Fprintf(&out, `\x{%x}`, value)
 				i = end
 				continue
 			case 'h':

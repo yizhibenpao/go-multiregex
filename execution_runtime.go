@@ -425,15 +425,42 @@ func executionShardCandidateBytes(db *Database) ([256]bool, bool, bool) {
 		if literal && indexed {
 			return candidates, true, true
 		}
-		if len(db.starts) == 0 ||
-			len(db.startFilters) != len(db.starts) {
-			return [256]bool{}, false, false
-		}
-		for _, filter := range db.startFilters {
-			if !filter.enabled || filter.nullable {
+		if len(db.starts) != 0 {
+			if len(db.startFilters) != len(db.starts) {
 				return [256]bool{}, false, false
 			}
-			addUTF8StartBytes(&candidates, filter.ranges)
+			for _, filter := range db.startFilters {
+				if !filter.enabled || filter.nullable {
+					return [256]bool{}, false, false
+				}
+				addUTF8StartBytes(&candidates, filter.ranges)
+			}
+			indexed = true
+		}
+		if len(db.byteStarts) != 0 {
+			if startCandidates, ok := executionByteStartCandidates(db); ok {
+				for value, possible := range startCandidates {
+					candidates[value] = candidates[value] || possible
+				}
+			} else {
+				if len(db.byteStartFilters) != len(db.byteStarts) {
+					return [256]bool{}, false, false
+				}
+				for _, filter := range db.byteStartFilters {
+					if !filter.enabled || filter.nullable {
+						return [256]bool{}, false, false
+					}
+					for value := 0; value < 256; value++ {
+						if charInRanges(rune(value), filter.ranges) {
+							candidates[value] = true
+						}
+					}
+				}
+			}
+			indexed = true
+		}
+		if !indexed {
+			return [256]bool{}, false, false
 		}
 		return candidates, true, false
 	}

@@ -71,6 +71,30 @@ func TestExecutionUTF8CandidateLeadRanges(t *testing.T) {
 	}
 }
 
+func TestExecutionShardCandidateBytesMergesByteAndUTF8Starts(t *testing.T) {
+	db, err := Compile([]Expression{
+		{ID: 1, Pattern: `[ab]`},
+		{ID: 2, Pattern: `(*UTF8)[xy]`},
+		{ID: 3, Pattern: `z`},
+	}, CompileOptions{Mode: ModeStream})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !db.requiresUTF8 || len(db.byteStarts) == 0 || len(db.starts) == 0 {
+		t.Fatalf("fixture did not create mixed byte/UTF-8 starts: requiresUTF8=%t byteStarts=%d starts=%d",
+			db.requiresUTF8, len(db.byteStarts), len(db.starts))
+	}
+	candidates, indexed, literal := executionShardCandidateBytes(db)
+	if !indexed || literal {
+		t.Fatalf("mixed candidate index = indexed:%t literal:%t", indexed, literal)
+	}
+	for _, value := range []byte{'a', 'x'} {
+		if !candidates[value] {
+			t.Fatalf("candidate byte %q was omitted from mixed byte/UTF-8 index", value)
+		}
+	}
+}
+
 func TestExecutionShardOverlapMatchesUnshardedBaseline(t *testing.T) {
 	rules := []Rule{
 		{ID: 30, Expr: `a`},

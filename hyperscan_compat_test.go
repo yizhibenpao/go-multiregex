@@ -66,6 +66,8 @@ func TestHyperscanSupportedSyntaxCorpus(t *testing.T) {
 		{name: "ungreedy mode", pattern: `(?U)a.+b`, data: []byte("a1b2b")},
 		{name: "extended mode", pattern: "(?x) a  # comment\n b", data: []byte("ab")},
 		{name: "comment group", pattern: `(?# comment)abc`, data: []byte("abc")},
+		{name: "extended comment group", pattern: `(?x)(?# comment)abc`, data: []byte("abc")},
+		{name: "scoped extended comment group", pattern: `(?x:(?# comment)abc)`, data: []byte("abc")},
 		{name: "branch reset", pattern: `(?|abc|def)`, data: []byte("def")},
 		{name: "no unnamed capture", pattern: `(?n)(abc)`, data: []byte("abc")},
 		{name: "duplicate capture names", pattern: `(?J)(?P<x>a)(?P<x>b)`, data: []byte("ab")},
@@ -148,6 +150,24 @@ func TestPortableEscapeSpansAcrossModes(t *testing.T) {
 			want:    [][2]uint64{{0, 1}},
 		},
 		{
+			name:    "braced-octal-open-bracket",
+			pattern: `\o{133}`,
+			data:    []byte("["),
+			want:    [][2]uint64{{0, 1}},
+		},
+		{
+			name:    "braced-octal-backslash",
+			pattern: `\o{134}`,
+			data:    []byte{'\\'},
+			want:    [][2]uint64{{0, 1}},
+		},
+		{
+			name:    "braced-octal-star",
+			pattern: `\o{52}`,
+			data:    []byte("*"),
+			want:    [][2]uint64{{0, 1}},
+		},
+		{
 			name:    "escape-character",
 			pattern: `\e`,
 			data:    []byte{0x1b},
@@ -220,6 +240,13 @@ func TestPortableEscapeSpansAcrossModes(t *testing.T) {
 			flags:   FlagUTF8,
 			data:    []byte("😀"),
 			want:    [][2]uint64{{0, 4}},
+		},
+		{
+			name:    "named-code-point-open-bracket",
+			pattern: `\N{U+005B}`,
+			flags:   FlagUTF8,
+			data:    []byte("["),
+			want:    [][2]uint64{{0, 1}},
 		},
 		{
 			name:    "quoted-literal",

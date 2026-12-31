@@ -208,6 +208,33 @@ func TestCompileLexicalShapeLimitsIgnoreQuotedEscapedAndUnboundedSyntax(t *testi
 	}
 }
 
+func TestCompileLexicalShapeCountsCompleteEscapesAsSingleNodes(t *testing.T) {
+	tests := []struct {
+		name    string
+		pattern string
+		flags   Flags
+	}{
+		{name: "short hex", pattern: `\x41`},
+		{name: "braced hex", pattern: `\x{41}`},
+		{name: "short unicode", pattern: `\u0041`},
+		{name: "long unicode", pattern: `\U00000041`},
+		{name: "braced octal", pattern: `\o{101}`},
+		{name: "unicode property", pattern: `\p{L}`, flags: FlagUTF8},
+		{name: "named code point", pattern: `\N{U+0041}`, flags: FlagUTF8},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := Compile([]Expression{{
+				ID:      1,
+				Pattern: tc.pattern,
+				Flags:   tc.flags,
+			}}, CompileOptions{MaxASTNodes: 1}); err != nil {
+				t.Fatalf("compile %q with one AST-node limit: %v", tc.pattern, err)
+			}
+		})
+	}
+}
+
 func TestCompileLexicalDepthDoesNotRejectFlattenedGroups(t *testing.T) {
 	for _, pattern := range []string{`(?:a)`, `(?i:a)`} {
 		t.Run(pattern, func(t *testing.T) {
