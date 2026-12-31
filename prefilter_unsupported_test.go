@@ -120,6 +120,12 @@ func TestPrefilterUnsupportedSyntaxSuperset(t *testing.T) {
 			want:    [2]uint64{0, 4},
 		},
 		{
+			name:    "braced-hex-repeat-suffix",
+			pattern: `^\x{41}+$`,
+			data:    []byte("AA"),
+			want:    [2]uint64{0, 2},
+		},
+		{
 			name:    "control-verb",
 			pattern: `a(*PRUNE)b`,
 			data:    []byte("ab"),
