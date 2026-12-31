@@ -261,23 +261,27 @@ func (f startFilter) allows(next rune, hasNext, end bool) bool {
 
 // Database is immutable after Compile and may be used concurrently.
 type Database struct {
-	mode                     Mode
-	states                   []nfaState
-	starts                   []int
-	byteStarts               []int
-	startFilters             []startFilter
-	byteStartFilters         []startFilter
-	patterns                 []patternMeta
-	ac                       *acAutomaton
-	acCaseless               bool
-	combinations             []combinationSpec
-	comboRefs                [][]int
-	trackAllStarts           bool
-	reportAllStarts          bool
-	maxActiveStarts          int
-	requiresUTF8             bool
-	requiresEndBeforeFinalNL bool
-	captureExpressions       []Expression
+	mode                      Mode
+	states                    []nfaState
+	starts                    []int
+	byteStarts                []int
+	startFilters              []startFilter
+	byteStartFilters          []startFilter
+	patterns                  []patternMeta
+	ac                        *acAutomaton
+	acCaseless                bool
+	blockGate                 *blockGate
+	blockAOT                  *blockAOTAttachment
+	blockGateEligible         bool
+	blockGateEligibilityReady bool
+	combinations              []combinationSpec
+	comboRefs                 [][]int
+	trackAllStarts            bool
+	reportAllStarts           bool
+	maxActiveStarts           int
+	requiresUTF8              bool
+	requiresEndBeforeFinalNL  bool
+	captureExpressions        []Expression
 }
 
 type fragment struct {
@@ -765,8 +769,7 @@ func literalExpressionPattern(pattern string, flags Flags) (string, error) {
 }
 
 func (d *Database) buildStartFilters() {
-	d.startFilters = buildStartFilters(d.states, d.starts)
-	d.byteStartFilters = buildStartFilters(d.states, d.byteStarts)
+	_ = d.buildStartFiltersContext(context.Background())
 }
 
 func buildStartFilters(states []nfaState, starts []int) []startFilter {
@@ -775,13 +778,73 @@ func buildStartFilters(states []nfaState, starts []int) []startFilter {
 }
 
 func (d *Database) buildStartFiltersContext(ctx context.Context) error {
+	eligible := computeBlockGateDatabaseEligible(d)
+	d.blockGateEligible = false
+	d.blockGateEligibilityReady = false
 	var err error
 	d.startFilters, err = buildStartFiltersContext(ctx, d.states, d.starts)
 	if err != nil {
+		d.blockGate = nil
 		return err
 	}
 	d.byteStartFilters, err = buildStartFiltersContext(ctx, d.states, d.byteStarts)
+	if err != nil {
+		d.blockGate = nil
+		return err
+	}
+	d.blockGate = nil
+	if !eligible {
+		d.blockGateEligibilityReady = true
+		return nil
+	}
+	d.blockGate, err = buildBlockGate(ctx, d)
+	if err != nil {
+		return err
+	}
+	d.blockGateEligible = true
+	d.blockGateEligibilityReady = true
 	return err
+}
+
+func blockGateDatabaseEligible(db *Database) bool {
+	if db == nil {
+		return false
+	}
+	if db.blockGateEligibilityReady {
+		return db.blockGateEligible
+	}
+	// Internal callers and tests may construct a Database without running the
+	// derived-metadata phase. Keep those values correct without mutating a
+	// potentially incomplete object.
+	return computeBlockGateDatabaseEligible(db)
+}
+
+func computeBlockGateDatabaseEligible(db *Database) bool {
+	if db == nil || db.mode != ModeBlock || db.requiresUTF8 ||
+		len(db.starts) != 0 || len(db.combinations) != 0 {
+		return false
+	}
+	for _, pattern := range db.patterns {
+		if pattern.Combination ||
+			pattern.Flags&(FlagUTF8|FlagUCP|FlagPrefilter|FlagCombination) != 0 ||
+			pattern.Ext != (ExpressionExtensions{}) {
+			return false
+		}
+	}
+	for _, state := range db.states {
+		if state.Kind == stateAssert &&
+			(state.Assert == assertGraphemeBoundary ||
+				state.Assert == assertNotGraphemeBoundary ||
+				state.Assert == assertGraphemeStart) {
+			return false
+		}
+		if state.Special == specialGraphemeToken ||
+			state.Special >= specialGraphemePropertyBase &&
+				state.Special <= specialGraphemePropertyBase+prExtendedPictographic {
+			return false
+		}
+	}
+	return true
 }
 
 func buildStartFiltersContext(ctx context.Context, states []nfaState, starts []int) ([]startFilter, error) {

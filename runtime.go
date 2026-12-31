@@ -184,6 +184,87 @@ type runtimeState struct {
 	finished         bool
 	initialized      bool
 	resourceExceeded bool
+	anyMode          bool
+	anyMatched       bool
+}
+
+type blockInput struct {
+	bytes       []byte
+	text        string
+	stringInput bool
+	offset      int
+	length      int
+	prefixNL    bool
+}
+
+func byteBlockInput(data []byte) blockInput {
+	return blockInput{bytes: data, length: len(data)}
+}
+
+func stringBlockInput(data string) blockInput {
+	return blockInput{text: data, stringInput: true, length: len(data)}
+}
+
+func (data blockInput) len() int {
+	if data.prefixNL {
+		return data.length + 1
+	}
+	return data.length
+}
+
+func (data blockInput) byteAt(offset int) byte {
+	if data.prefixNL {
+		if offset == 0 {
+			return '\n'
+		}
+		offset--
+	}
+	offset += data.offset
+	if data.stringInput {
+		return data.text[offset]
+	}
+	return data.bytes[offset]
+}
+
+func (data blockInput) runeAt(offset int, utf8Mode bool) (rune, int) {
+	if data.prefixNL {
+		if offset == 0 {
+			return '\n', 1
+		}
+		offset--
+	}
+	offset += data.offset
+	if data.stringInput {
+		if utf8Mode {
+			return utf8.DecodeRuneInString(data.text[offset:])
+		}
+		return rune(data.text[offset]), 1
+	}
+	if utf8Mode {
+		return utf8.DecodeRune(data.bytes[offset:])
+	}
+	return rune(data.bytes[offset]), 1
+}
+
+func (data blockInput) slice(start, end int) blockInput {
+	if data.prefixNL {
+		if start == 0 {
+			if end == 0 {
+				data.prefixNL = false
+				data.length = 0
+				return data
+			}
+			data.length = end - 1
+			return data
+		}
+		data.offset += start - 1
+		data.length = end - start
+		data.prefixNL = false
+		return data
+	}
+	data.offset += start
+	data.length = end - start
+	return data
 }
 
 type closureItem struct {
@@ -192,9 +273,9 @@ type closureItem struct {
 }
 
 func (rt *runtimeState) reset() {
-	rt.raw.clear()
-	rt.nextRaw.clear()
-	rt.closure.clear()
+	rt.raw.reset()
+	rt.nextRaw.reset()
+	rt.closure.reset()
 	rt.queue = rt.queue[:0]
 	rt.acState = 0
 	rt.pos = 0
@@ -222,6 +303,8 @@ func (rt *runtimeState) reset() {
 	rt.terminated = false
 	rt.finished = false
 	rt.resourceExceeded = false
+	rt.anyMode = false
+	rt.anyMatched = false
 	rt.budget.exceeded = false
 	if rt.byteNFA != nil {
 		rt.byteNFA.reset()
@@ -389,8 +472,10 @@ func (rt *runtimeState) clone() *runtimeState {
 
 // Scratch is reusable block-scan state. It must not be used concurrently.
 type Scratch struct {
-	db *Database
-	rt *runtimeState
+	db               *Database
+	rt               *runtimeState
+	blockGateScratch blockGateScratch
+	blockVerifier    blockVerifier
 }
 
 func AllocateScratch(db *Database) (*Scratch, error) {
@@ -427,6 +512,13 @@ func (d *Database) ScanWithScratch(scratch *Scratch, data []byte, handler MatchH
 	if err := scratch.Reset(); err != nil {
 		return err
 	}
+	if gate := d.blockGate; gate != nil && d.ac == nil && len(gate.ungated) == 0 {
+		if len(blockCandidates(gate, &scratch.blockGateScratch, data)) == 0 {
+			scratch.blockGateScratch.misses++
+			return nil
+		}
+		scratch.blockGateScratch.hits++
+	}
 	return scratch.rt.scan(data, handler, true)
 }
 
@@ -456,6 +548,14 @@ func (rt *runtimeState) resetEmit() {
 }
 
 func (rt *runtimeState) scan(data []byte, handler MatchHandler, final bool) error {
+	return rt.scanInput(byteBlockInput(data), handler, final, false)
+}
+
+func (rt *runtimeState) scanString(data string, handler MatchHandler, final bool) error {
+	return rt.scanInput(stringBlockInput(data), handler, final, true)
+}
+
+func (rt *runtimeState) scanInput(data blockInput, handler MatchHandler, final, utf8Validated bool) error {
 	if rt.finished {
 		return ErrClosedStream
 	}
@@ -465,44 +565,48 @@ func (rt *runtimeState) scan(data []byte, handler MatchHandler, final bool) erro
 	if rt.resourceExceeded {
 		return ErrResourceLimit
 	}
-	if rt.requiresUTF8() {
+	if rt.requiresUTF8() && data.stringInput && !utf8Validated {
+		return fmt.Errorf("acregexp: invalid UTF-8 input")
+	}
+	if rt.requiresUTF8() && !data.stringInput {
 		var err error
-		data, err = rt.prepareUTF8(data, final)
+		prepared, err := rt.prepareUTF8(data.bytes, final)
 		if err != nil {
 			return err
 		}
+		data = byteBlockInput(prepared)
 	}
 	if rt.pendingFinalNL {
-		if len(data) == 0 && !final {
+		if data.len() == 0 && !final {
 			return nil
 		}
-		combined := make([]byte, 0, len(data)+1)
-		combined = append(combined, '\n')
-		combined = append(combined, data...)
-		data = combined
+		data.prefixNL = true
 		rt.pendingFinalNL = false
 	}
-	if rt.db.requiresEndBeforeFinalNL && !final && len(data) != 0 && data[len(data)-1] == '\n' {
-		data = data[:len(data)-1]
+	if rt.db.requiresEndBeforeFinalNL && !final && data.len() != 0 && data.byteAt(data.len()-1) == '\n' {
+		data = data.slice(0, data.len()-1)
 		rt.pendingFinalNL = true
 	}
 	if rt.db.ac != nil && len(rt.db.states) == 0 && len(rt.db.combinations) == 0 {
-		return rt.scanAC(data, handler)
+		if data.stringInput {
+			return rt.scanACString(data.text, handler)
+		}
+		return rt.scanAC(data.bytes, handler)
 	}
 	hasCombinations := len(rt.db.combinations) != 0
 
-	for offset := 0; offset < len(data); {
+	for offset := 0; offset < data.len(); {
 		var r rune
 		var width int
 		if rt.requiresUTF8() {
-			r, width = utf8.DecodeRune(data[offset:])
+			r, width = data.runeAt(offset, true)
 		} else {
-			r, width = rune(data[offset]), 1
+			r, width = rune(data.byteAt(offset)), 1
 		}
 		if r == utf8.RuneError && width == 1 && rt.requiresUTF8() {
 			return fmt.Errorf("acregexp: invalid UTF-8 input at byte offset %d", rt.pos)
 		}
-		nextIsFinal := final && offset+width == len(data)
+		nextIsFinal := final && offset+width == data.len()
 		idleMain := rt.idleStartFilterRejects(r, true, nextIsFinal, false)
 		if idleMain {
 			rt.closure.reset()
@@ -513,8 +617,9 @@ func (rt *runtimeState) scan(data []byte, handler MatchHandler, final bool) erro
 			}
 		}
 		if rt.byteNFA != nil {
-			for i, b := range data[offset : offset+width] {
-				byteIsFinal := final && offset+i+1 == len(data)
+			for i := 0; i < width; i++ {
+				b := data.byteAt(offset + i)
+				byteIsFinal := final && offset+i+1 == data.len()
 				if rt.byteNFA.idleStartFilterRejects(rune(b), true, byteIsFinal, false) {
 					rt.byteNFA.closure.reset()
 					rt.byteNFA.queue = rt.byteNFA.queue[:0]
@@ -530,6 +635,9 @@ func (rt *runtimeState) scan(data []byte, handler MatchHandler, final bool) erro
 						}
 						return err
 					}
+					if rt.anyMatched {
+						return errAnyMatch
+					}
 					if hasCombinations {
 						if err := rt.finishCombinations(rt.byteNFA.pos, false, handler); err != nil {
 							return err
@@ -543,9 +651,12 @@ func (rt *runtimeState) scan(data []byte, handler MatchHandler, final bool) erro
 						}
 						return err
 					}
+					if rt.anyMatched {
+						return errAnyMatch
+					}
 					rt.byteNFA.prev = rune(b)
 					rt.byteNFA.hasPrev = true
-					if hasCombinations && len(data[offset:offset+width]) > 1 && rt.byteNFA.pos < rt.pos+uint64(width) {
+					if hasCombinations && width > 1 && rt.byteNFA.pos < rt.pos+uint64(width) {
 						if err := rt.finishCombinations(rt.byteNFA.pos, false, handler); err != nil {
 							return err
 						}
@@ -559,7 +670,7 @@ func (rt *runtimeState) scan(data []byte, handler MatchHandler, final bool) erro
 				}
 			}
 		}
-		if err := rt.consume(r, width, data[offset:offset+width], handler); err != nil {
+		if err := rt.consumeInput(r, width, data.slice(offset, offset+width), handler); err != nil {
 			return err
 		}
 		if hasCombinations {
@@ -580,6 +691,9 @@ func (rt *runtimeState) scan(data []byte, handler MatchHandler, final bool) erro
 					rt.resourceExceeded = true
 				}
 				return err
+			}
+			if rt.anyMatched {
+				return errAnyMatch
 			}
 		}
 		if err := rt.boundary(0, false, false, true, handler); err != nil {
@@ -630,6 +744,52 @@ func (rt *runtimeState) scanAC(data []byte, handler MatchHandler) error {
 			}
 			if pattern.Single {
 				rt.reported[patternIndex] = true
+			}
+			if rt.anyMode && !pattern.Quiet {
+				rt.anyMatched = true
+				return errAnyMatch
+			}
+			if pattern.Quiet || handler == nil {
+				continue
+			}
+			if err := handler(Match{ID: pattern.ID, From: from, To: rt.pos, Flags: 0}); err != nil {
+				if err == ErrScanTerminated {
+					rt.terminated = true
+				}
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (rt *runtimeState) scanACString(data string, handler MatchHandler) error {
+	for i := 0; i < len(data); i++ {
+		b := data[i]
+		if rt.db.acCaseless {
+			b = foldByte(b)
+		}
+		rt.acState = rt.db.ac.nodes[rt.acState].Next[b]
+		rt.pos++
+		for _, patternIndex := range rt.db.ac.nodes[rt.acState].Output {
+			pattern := &rt.db.patterns[patternIndex]
+			if pattern.Single && rt.reported[patternIndex] {
+				continue
+			}
+			length := uint64(len(pattern.Literal))
+			if rt.pos < length {
+				continue
+			}
+			from := rt.pos - length
+			if !matchWithin(&pattern.Ext, from, rt.pos) {
+				continue
+			}
+			if pattern.Single {
+				rt.reported[patternIndex] = true
+			}
+			if rt.anyMode && !pattern.Quiet {
+				rt.anyMatched = true
+				return errAnyMatch
 			}
 			if pattern.Quiet || handler == nil {
 				continue
@@ -782,6 +942,10 @@ func (rt *runtimeState) boundary(next rune, hasNext, nextIsFinal, end bool, hand
 }
 
 func (rt *runtimeState) consume(r rune, width int, rawBytes []byte, handler MatchHandler) error {
+	return rt.consumeInput(r, width, byteBlockInput(rawBytes), handler)
+}
+
+func (rt *runtimeState) consumeInput(r rune, width int, rawInput blockInput, handler MatchHandler) error {
 	rt.nextRaw.reset()
 	for _, stateIndex := range rt.closure.states {
 		state := &rt.db.states[stateIndex]
@@ -829,7 +993,8 @@ func (rt *runtimeState) consume(r rune, width int, rawBytes []byte, handler Matc
 	}
 	if rt.db.ac != nil {
 		bytePos := rt.pos - uint64(width)
-		for i, b := range rawBytes {
+		for i := 0; i < rawInput.len(); i++ {
+			b := rawInput.byteAt(i)
 			if rt.db.acCaseless {
 				b = foldByte(b)
 			}
@@ -852,6 +1017,10 @@ func (rt *runtimeState) consume(r rune, width int, rawBytes []byte, handler Matc
 				if pattern.Single {
 					rt.reported[patternIndex] = true
 				}
+				if rt.anyMode && !pattern.Quiet {
+					rt.anyMatched = true
+					return errAnyMatch
+				}
 				if pattern.Quiet {
 					continue
 				}
@@ -864,7 +1033,6 @@ func (rt *runtimeState) consume(r rune, width int, rawBytes []byte, handler Matc
 					}
 				}
 			}
-			_ = i
 		}
 	}
 	return nil
@@ -920,6 +1088,10 @@ func (rt *runtimeState) emit(patternIndex int, from, to uint64, handler MatchHan
 	if pattern.Single {
 		rt.reported[patternIndex] = true
 	}
+	if rt.anyMode && !pattern.Quiet {
+		rt.anyMatched = true
+		return errAnyMatch
+	}
 	if pattern.Quiet {
 		return nil
 	}
@@ -936,9 +1108,14 @@ func (rt *runtimeState) emit(patternIndex int, from, to uint64, handler MatchHan
 }
 
 func (rt *runtimeState) observeMatch(patternIndex int) {
-	if len(rt.db.combinations) == 0 ||
-		patternIndex < 0 || patternIndex >= len(rt.db.patterns) ||
+	if patternIndex < 0 || patternIndex >= len(rt.db.patterns) ||
 		rt.db.patterns[patternIndex].Combination {
+		return
+	}
+	if rt.anyMode && !rt.db.patterns[patternIndex].Quiet {
+		rt.anyMatched = true
+	}
+	if len(rt.db.combinations) == 0 {
 		return
 	}
 	rt.comboMatched[patternIndex] = true
@@ -1004,6 +1181,10 @@ func (rt *runtimeState) emitCombination(combinationIndex int, to uint64, handler
 	}
 	if pattern.Single {
 		rt.reported[spec.Pattern] = true
+	}
+	if rt.anyMode {
+		rt.anyMatched = true
+		return errAnyMatch
 	}
 	if handler == nil {
 		return nil

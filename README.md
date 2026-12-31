@@ -449,8 +449,12 @@ with `CGO_ENABLED=0`.
   Position-specific proof pruning bypasses the position-independent cache;
   re-entry synchronizes the actual live subset. Pruned transitions are never
   stored as ordinary byte transitions.
-  Defaults are 4,096 states and 64 MiB conservative cache-storage charges,
-  separate from the replay-buffer limit.
+  Defaults are 65,536 states and 1 TiB (1,024 GiB) conservative
+  cache-storage charges, separate from the replay-buffer limit. The byte
+  budget is a lazy accounting/freeze threshold, not preallocated memory or a
+  process-wide RSS limit; each scanner cache grows on demand, and concurrent
+  scanners can therefore retain substantial memory before reaching their
+  individual limits.
   `DFAPromoteAfter` defaults to 3 exact ordered-subset observations; 1
   restores immediate promotion, not unlimited caching. Only the empty initial
   state is bootstrapped. Cold candidates retain a key/count, not a dense

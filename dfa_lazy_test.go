@@ -35,6 +35,42 @@ func scanPlanChunks(t testing.TB, p *Program, data []byte, width int) ([]Match, 
 	return matches, s
 }
 
+func TestDFAZeroConfigUsesDefaultLimits(t *testing.T) {
+	db, err := Compile([]Expression{{ID: 1, Pattern: `a+`}}, CompileOptions{Mode: ModeStream})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lazy := newLazyDFA(db, lazyDFAConfig{})
+	if lazy == nil {
+		t.Fatal("eligible database did not create a lazy DFA")
+	}
+	assertDefaults := func(name string, config lazyDFAConfig) {
+		t.Helper()
+		if config.maxStates != 65_536 || config.maxBytes != int64(1)<<40 {
+			t.Fatalf("%s zero-value config got limits (%d states, %d bytes), want (65536 states, 1 TiB)",
+				name, config.maxStates, config.maxBytes)
+		}
+	}
+	assertDefaults("lazy DFA", lazy.config)
+
+	ordered := newOrderedCache(&orderedProgram{}, lazyDFAConfig{}, 0)
+	if ordered == nil {
+		t.Fatal("zero-value config did not create an ordered cache")
+	}
+	assertDefaults("ordered cache", ordered.config)
+
+	blockDB, err := Compile([]Expression{{ID: 1, Pattern: `a+`}}, CompileOptions{Mode: ModeBlock})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var block blockVerifier
+	verifyBlock(blockDB, &block, []byte("x"), blockDB.byteStarts)
+	if !block.dfa.initialized {
+		t.Fatal("zero-value config did not initialize the block verifier DFA")
+	}
+	assertDefaults("block verifier", block.dfa.config)
+}
+
 func TestLazyDFAPlanDifferential(t *testing.T) {
 	sets := [][]Rule{
 		{{ID: 1, Expr: `a+`}},

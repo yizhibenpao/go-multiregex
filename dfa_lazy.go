@@ -6,10 +6,11 @@ import (
 )
 
 const (
-	defaultMaxDFAStates = 4096
-	defaultMaxDFABytes  = 64 << 20
+	defaultMaxDFAStates = 65_536
+	defaultMaxDFABytes  = 1 << 40
 	// Conservative 64-bit charges include headers, map storage and the dense
-	// transition table, and also upper-bound 32-bit retained storage.
+	// transition table, and also upper-bound 32-bit retained storage. These
+	// limits are ceilings only; DFA storage is allocated lazily.
 	dfaStateBytes = 2560
 	dfaPairBytes  = 192
 )
